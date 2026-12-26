@@ -40,8 +40,9 @@ public struct HistoryRecord: Identifiable, Codable, Equatable, Sendable {
 }
 
 /// 识别历史磁盘存储：
-/// - 索引存 `Application Support/SnapTranslator/history/index.json`
-/// - 图片经安全降采样（最长边 ≤ 1600pt）+ JPEG 压缩落盘，彻底解决内存爆涨与重启丢失
+/// - 索引存 `Application Support/SnapTranslator/history/index.json`（紧凑 JSON + 后台串行队列原子写入）
+/// - 图片按像素尺寸降采样（最长边 ≤ 1600px，保留逻辑点宽高比）+ 后台 JPEG 压缩落盘
+/// - 使用 NSCache 管理内存缩略图缓存，避免大历史列表内存膨胀
 /// - 星标条目在裁剪上限时优先保留，删除时自动清理孤儿图片文件
 @MainActor
 public final class HistoryStore: ObservableObject {
@@ -53,10 +54,12 @@ public final class HistoryStore: ObservableObject {
     private let baseDirectory: URL?
     private let indexURL: URL?
     private let imagesDirectory: URL?
-    /// 内存图片缓存（限制数量，避免大历史列表内存膨胀）
-    private var imageCache: [UUID: NSImage] = [:]
+    private let ioQueue = DispatchQueue(label: "com.deshun.snaptranslator.history-io", qos: .utility)
+    private let imageCache = NSCache<NSUUID, NSImage>()
 
     public init(inMemory: Bool = false, customDirectory: URL? = nil) {
+        imageCache.countLimit = 40
+
         if inMemory {
             baseDirectory = nil
             indexURL = nil
@@ -82,7 +85,7 @@ public final class HistoryStore: ObservableObject {
         load()
     }
 
-    /// 新增一条历史记录并落盘
+    /// 新增一条历史记录并异步落盘
     @discardableResult
     public func append(
         image: NSImage?,
@@ -99,16 +102,25 @@ public final class HistoryStore: ObservableObject {
         var fileName: String?
 
         if let image {
-            let archived = Self.downsampleIfNeeded(image, maxSide: 1600)
-            imageCache[id] = archived
-            if let imagesDirectory, let jpeg = archived.jpegData(compressionFactor: 0.84) {
+            // 先放入内存缓存供即时回看，再在后台线程降采样并写入磁盘
+            imageCache.setObject(image, forKey: id as NSUUID)
+            if let imagesDirectory, let cg = image.cgImageFast {
                 let name = "\(id.uuidString).jpg"
                 let url = imagesDirectory.appendingPathComponent(name)
-                do {
-                    try jpeg.write(to: url, options: .atomic)
-                    fileName = name
-                } catch {
-                    AppLogger.persistence.error("历史图片写入失败: \(error.localizedDescription, privacy: .public)")
+                let origPointSize = image.size
+                fileName = name
+                ioQueue.async { [weak self] in
+                    let archived = Self.downsampleIfNeeded(cgImage: cg, originalPointSize: origPointSize, maxPixelSide: 1600)
+                    guard let jpeg = archived.jpegData(compressionFactor: 0.84) else { return }
+                    do {
+                        try jpeg.write(to: url, options: .atomic)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.records.contains(where: { $0.id == id }) else { return }
+                            self.imageCache.setObject(archived, forKey: id as NSUUID)
+                        }
+                    } catch {
+                        AppLogger.persistence.error("历史图片写入失败: \(error.localizedDescription, privacy: .public)")
+                    }
                 }
             }
         }
@@ -141,7 +153,7 @@ public final class HistoryStore: ObservableObject {
         if let idx = records.firstIndex(where: { $0.id == recordID }) {
             let removed = records.remove(at: idx)
             removeImageFile(for: removed)
-            imageCache.removeValue(forKey: recordID)
+            imageCache.removeObject(forKey: recordID as NSUUID)
             persistIndex()
         }
     }
@@ -151,14 +163,14 @@ public final class HistoryStore: ObservableObject {
             let toRemove = records.filter { !$0.isStarred }
             for item in toRemove {
                 removeImageFile(for: item)
-                imageCache.removeValue(forKey: item.id)
+                imageCache.removeObject(forKey: item.id as NSUUID)
             }
             records.removeAll { !$0.isStarred }
         } else {
             for item in records {
                 removeImageFile(for: item)
             }
-            imageCache.removeAll()
+            imageCache.removeAllObjects()
             records.removeAll()
         }
         persistIndex()
@@ -184,16 +196,16 @@ public final class HistoryStore: ObservableObject {
                 keptUnstarred += 1
             } else {
                 removeImageFile(for: record)
-                imageCache.removeValue(forKey: record.id)
+                imageCache.removeObject(forKey: record.id as NSUUID)
             }
         }
         records = remaining
         persistIndex()
     }
 
-    /// 按需读取历史图片（带轻量缓存）
+    /// 按需读取历史图片（NSCache 自动淘汰）
     public func image(for record: HistoryRecord) -> NSImage? {
-        if let cached = imageCache[record.id] {
+        if let cached = imageCache.object(forKey: record.id as NSUUID) {
             return cached
         }
         guard let fileName = record.imageFileName,
@@ -201,11 +213,13 @@ public final class HistoryStore: ObservableObject {
               let loaded = NSImage(contentsOf: url)
         else { return nil }
 
-        if imageCache.count > 40 {
-            imageCache.removeAll()
-        }
-        imageCache[record.id] = loaded
+        imageCache.setObject(loaded, forKey: record.id as NSUUID)
         return loaded
+    }
+
+    /// 等待所有后台挂起的磁盘写入完成（用于应用退出前或单元测试断言前）
+    public func flush() {
+        ioQueue.sync {}
     }
 
     // MARK: - 私有辅助
@@ -221,13 +235,15 @@ public final class HistoryStore: ObservableObject {
 
     private func persistIndex() {
         guard let indexURL else { return }
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted]
-            let data = try encoder.encode(records)
-            try data.write(to: indexURL, options: .atomic)
-        } catch {
-            AppLogger.persistence.error("识别历史索引写入失败: \(error.localizedDescription, privacy: .public)")
+        let snapshot = records
+        ioQueue.async {
+            do {
+                let encoder = JSONEncoder()
+                let data = try encoder.encode(snapshot)
+                try data.write(to: indexURL, options: .atomic)
+            } catch {
+                AppLogger.persistence.error("识别历史索引写入失败: \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
@@ -235,34 +251,56 @@ public final class HistoryStore: ObservableObject {
         guard let fileName = record.imageFileName,
               let url = imagesDirectory?.appendingPathComponent(fileName)
         else { return }
-        try? FileManager.default.removeItem(at: url)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
-    /// 纯 CoreGraphics 降采样（避免已废弃的 NSImage.lockFocus）
-    private static func downsampleIfNeeded(_ image: NSImage, maxSide: CGFloat) -> NSImage {
-        let size = image.size
-        let longest = max(size.width, size.height)
-        guard longest > maxSide, let cg = image.cgImageFast else { return image }
+    /// 纯 CoreGraphics 像素级降采样（按 Retina 真实像素判断并保留逻辑点宽高比）
+    nonisolated public static func downsampleIfNeeded(
+        cgImage cg: CGImage,
+        originalPointSize: NSSize,
+        maxPixelSide: CGFloat
+    ) -> NSImage {
+        let pixelW = CGFloat(cg.width)
+        let pixelH = CGFloat(cg.height)
+        let longestPixel = max(pixelW, pixelH)
+        let basePointSize = (originalPointSize.width > 0 && originalPointSize.height > 0)
+            ? originalPointSize
+            : NSSize(width: pixelW, height: pixelH)
 
-        let scale = maxSide / longest
-        let targetW = max(1, Int((size.width * scale).rounded(.down)))
-        let targetH = max(1, Int((size.height * scale).rounded(.down)))
+        guard longestPixel > maxPixelSide, longestPixel > 0 else {
+            return NSImage(cgImage: cg, size: basePointSize)
+        }
+
+        let scale = maxPixelSide / longestPixel
+        let targetPixelW = max(1, Int((pixelW * scale).rounded(.down)))
+        let targetPixelH = max(1, Int((pixelH * scale).rounded(.down)))
+        let targetPointSize = NSSize(
+            width: max(1, (basePointSize.width * scale).rounded(.down)),
+            height: max(1, (basePointSize.height * scale).rounded(.down))
+        )
+
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
         guard let ctx = CGContext(
             data: nil,
-            width: targetW,
-            height: targetH,
+            width: targetPixelW,
+            height: targetPixelH,
             bitsPerComponent: 8,
             bytesPerRow: 0,
             space: colorSpace,
             bitmapInfo: bitmapInfo
-        ) else { return image }
+        ) else {
+            return NSImage(cgImage: cg, size: basePointSize)
+        }
 
         ctx.interpolationQuality = .high
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
-        guard let outCG = ctx.makeImage() else { return image }
-        return NSImage(cgImage: outCG, size: NSSize(width: targetW, height: targetH))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetPixelW, height: targetPixelH))
+        guard let outCG = ctx.makeImage() else {
+            return NSImage(cgImage: cg, size: basePointSize)
+        }
+        return NSImage(cgImage: outCG, size: targetPointSize)
     }
 }

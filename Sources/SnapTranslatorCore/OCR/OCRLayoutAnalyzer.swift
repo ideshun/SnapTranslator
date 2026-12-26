@@ -1,21 +1,51 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
 /// OCR 2D 排版分析器：
-/// 1. 识别阅读顺序（支持多栏/并行区块，避免左右栏互相串行）
-/// 2. 按行高一致性、水平对齐与垂直行距聚类视觉段落块
+/// 1. 识别阅读顺序（支持多栏/并行区块，同行从左到右、从上到下）
+/// 2. 结合几何对齐、早断行检测、左侧序号徽章与可选图像背景/分割线采样，区分独立 UI 选项与真实折行段落
 /// 3. 智能拼接折行（修复英文行尾连字符 `word-\nnext`，中/日/韩不插多余空格，拉丁语系补空格）
 public enum OCRLayoutAnalyzer {
-    public static func analyze(_ rawLines: [OCRLine]) -> [OCRBlock] {
+    public static func analyze(
+        _ rawLines: [OCRLine],
+        cgImage: CGImage? = nil,
+        sampler prebuiltSampler: ImageTranslationRenderer.NormalizedRGBASampler? = nil
+    ) -> [OCRBlock] {
         let lines = rawLines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !lines.isEmpty else { return [] }
 
         let overallAvgH = lines.map(\.boundingBox.height).reduce(0, +) / CGFloat(lines.count)
         let ordered = sortReadingOrder(lines)
 
+        let sampler = prebuiltSampler ?? cgImage.flatMap { ImageTranslationRenderer.NormalizedRGBASampler(cgImage: $0) }
+        var rowBgs: [UUID: ImageTranslationRenderer.RGBColor] = [:]
+        var pixelRects: [UUID: CGRect] = [:]
+        if let sampler {
+            let pw = CGFloat(sampler.width)
+            let ph = CGFloat(sampler.height)
+            for line in ordered {
+                let rect = CGRect(
+                    x: line.boundingBox.minX * pw,
+                    y: line.boundingBox.minY * ph,
+                    width: line.boundingBox.width * pw,
+                    height: line.boundingBox.height * ph
+                )
+                pixelRects[line.id] = rect
+                rowBgs[line.id] = sampler.sampleBackgroundRGB(pixelRect: rect)
+            }
+        }
+
         var groups: [[OCRLine]] = []
         for line in ordered {
-            if let groupIndex = findMatchingGroup(for: line, in: groups) {
+            if let groupIndex = findMatchingGroup(
+                for: line,
+                in: groups,
+                allLines: ordered,
+                sampler: sampler,
+                pixelRects: pixelRects,
+                rowBgs: rowBgs
+            ) {
                 groups[groupIndex].append(line)
             } else {
                 groups.append([line])
@@ -58,6 +88,50 @@ public enum OCRLayoutAnalyzer {
         }
     }
 
+    /// 逐行独立成块（按标准视觉阅读顺序），用于「原始换行」模式或逐行 1:1 渲染回退
+    public static func singleLineBlocks(from rawLines: [OCRLine]) -> [OCRBlock] {
+        let lines = sortReadingOrder(
+            rawLines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        )
+        guard !lines.isEmpty else { return [] }
+        let overallAvgH = lines.map(\.boundingBox.height).reduce(0, +) / CGFloat(lines.count)
+        return lines.enumerated().map { idx, line in
+            let h = line.boundingBox.height
+            return OCRBlock(
+                id: idx + 1,
+                lines: [line],
+                mergedText: line.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                boundingBox: line.boundingBox,
+                averageLineHeight: h,
+                isProminent: h > overallAvgH * 1.18
+            )
+        }
+    }
+
+    /// 判断文本是否包含需要翻译的文字字母或表意字符（跳过纯数字徽章 `1/2/3/4`、纯标点/图标）
+    public static func isTranslatable(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.letters.contains(scalar) || isCJKIdeographOrKana(scalar) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 按标准阅读顺序排序（自上而下，同行自左向右）
+    public static func sortReadingOrder(_ lines: [OCRLine]) -> [OCRLine] {
+        lines.sorted { a, b in
+            let yDiff = a.boundingBox.midY - b.boundingBox.midY
+            let threshold = min(a.boundingBox.height, b.boundingBox.height) * 0.45
+            if abs(yDiff) > threshold {
+                return yDiff > 0
+            }
+            return a.boundingBox.minX < b.boundingBox.minX
+        }
+    }
+
     /// 合并同一段落块内的折行文本
     public static func mergeLines(_ lines: [OCRLine]) -> String {
         guard !lines.isEmpty else { return "" }
@@ -88,24 +162,24 @@ public enum OCRLayoutAnalyzer {
 
     // MARK: - 内部聚类辅助
 
-    private static func sortReadingOrder(_ lines: [OCRLine]) -> [OCRLine] {
-        lines.sorted { a, b in
-            let yDiff = a.boundingBox.midY - b.boundingBox.midY
-            let threshold = min(a.boundingBox.height, b.boundingBox.height) * 0.45
-            if abs(yDiff) > threshold {
-                return yDiff > 0
-            }
-            return a.boundingBox.minX < b.boundingBox.minX
-        }
-    }
+    private static func findMatchingGroup(
+        for line: OCRLine,
+        in groups: [[OCRLine]],
+        allLines: [OCRLine],
+        sampler: ImageTranslationRenderer.NormalizedRGBASampler?,
+        pixelRects: [UUID: CGRect],
+        rowBgs: [UUID: ImageTranslationRenderer.RGBColor]
+    ) -> Int? {
+        guard isTranslatable(line.text) else { return nil }
+        let lineHasBadge = hasSameRowLeftBadge(for: line, in: allLines)
 
-    /// 查找最适合合并的已有段落组（兼容双栏排版：只合并水平有重叠且左边界相近、垂直紧凑、行高接近的组）
-    private static func findMatchingGroup(for line: OCRLine, in groups: [[OCRLine]]) -> Int? {
         var bestIndex: Int?
         var bestGap: CGFloat = .greatestFiniteMagnitude
 
         for (index, group) in groups.enumerated() {
             guard let last = group.last else { continue }
+            guard isTranslatable(last.text) else { continue }
+
             let box1 = last.boundingBox
             let box2 = line.boundingBox
 
@@ -115,21 +189,51 @@ public enum OCRLayoutAnalyzer {
             let heightDiff = abs(box1.height - box2.height) / maxH
             guard heightDiff <= 0.18 else { continue }
 
-            // 2. 垂直间距紧凑（新行在上一行下方）
+            // 2. 垂直间距紧凑（收紧至 0.75 * avgH，避免独立 UI 列表/菜单项误合并）
             let avgH = (box1.height + box2.height) / 2
             let vGap = box1.minY - box2.maxY
-            guard vGap >= -avgH * 0.35, vGap <= avgH * 1.15 else { continue }
+            guard vGap >= -avgH * 0.20, vGap <= avgH * 0.75 else { continue }
 
-            // 3. 水平重叠检测（防止左右双栏被错误合并）
+            // 3. 水平重叠且边界对齐（左对齐或居中对齐）
             let groupBox = unionBox(group)
             let overlapX = min(groupBox.maxX, box2.maxX) - max(groupBox.minX, box2.minX)
             let minW = min(groupBox.width, box2.width)
             let hasHorizontalOverlap = minW > 0 && (overlapX / minW) >= 0.25
-            let leftAligned = abs(groupBox.minX - box2.minX) <= max(0.06, avgH * 2.5)
-            guard hasHorizontalOverlap || leftAligned else { continue }
+            let alignTol = max(0.035, avgH * 1.5)
+            let leftAligned = abs(groupBox.minX - box2.minX) <= alignTol
+            let centerAligned = abs(groupBox.midX - box2.midX) <= alignTol
+            guard hasHorizontalOverlap && (leftAligned || centerAligned) else { continue }
 
-            // 4. 列表项独立成块（如 "• ", "- ", "1. " 开头的项不强行吞并到前一段）
-            if isListItemStart(line.text) { continue }
+            // 4. 列表项或同行左侧序号徽章独立成块
+            if isListItemStart(line.text) || lineHasBadge || hasSameRowLeftBadge(for: last, in: allLines) {
+                continue
+            }
+
+            // 5. 早断行守卫：上一行未排满即主动换行（如短菜单项上方紧邻长选项）禁止合并
+            let lastTrimmed = last.text.trimmingCharacters(in: .whitespaces)
+            if !lastTrimmed.hasSuffix("-"), box1.width < box2.width * 0.72 {
+                continue
+            }
+
+            // 6. 段尾句号守卫：若上一行以句末标点结束且明显短于当前最宽行，视为前一段已结束
+            let groupMaxW = max(group.map(\.boundingBox.width).max() ?? box1.width, box2.width)
+            if endsWithSentencePunctuation(lastTrimmed), box1.width < groupMaxW * 0.82 {
+                continue
+            }
+
+            // 7. 图像视觉守卫：不同行底色（高亮选中行 vs 普通行）或存在水平分割线时禁止合并
+            if let sampler,
+               let rect1 = pixelRects[last.id],
+               let rect2 = pixelRects[line.id],
+               let bg1 = rowBgs[last.id],
+               let bg2 = rowBgs[line.id] {
+                if bg1.distance(to: bg2) > 0.055 {
+                    continue
+                }
+                if sampler.hasHorizontalDivider(between: rect1, and: rect2, upperBg: bg1, lowerBg: bg2) {
+                    continue
+                }
+            }
 
             if vGap < bestGap {
                 bestGap = vGap
@@ -137,6 +241,26 @@ public enum OCRLayoutAnalyzer {
             }
         }
         return bestIndex
+    }
+
+    private static func hasSameRowLeftBadge(for target: OCRLine, in allLines: [OCRLine]) -> Bool {
+        let tBox = target.boundingBox
+        for candidate in allLines where candidate.id != target.id {
+            let cBox = candidate.boundingBox
+            guard cBox.width < 0.08 else { continue }
+            let vOverlap = min(tBox.maxY, cBox.maxY) - max(tBox.minY, cBox.minY)
+            let minH = min(tBox.height, cBox.height)
+            guard minH > 0, vOverlap > minH * 0.45 else { continue }
+            if cBox.maxX <= tBox.minX + 0.01 && (tBox.minX - cBox.maxX) <= 0.06 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func endsWithSentencePunctuation(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        return last == "." || last == "!" || last == "?" || last == "。" || last == "！" || last == "？"
     }
 
     private static func isListItemStart(_ text: String) -> Bool {
@@ -164,6 +288,19 @@ public enum OCRLayoutAnalyzer {
             return false
         }
         return true
+    }
+
+    private static func isCJKIdeographOrKana(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3040...0x30FF, // 日文假名
+             0x3400...0x4DBF, // CJK 扩展 A
+             0x4E00...0x9FFF, // CJK 基本
+             0xAC00...0xD7A3, // 韩文谚文
+             0xF900...0xFAFF: // CJK 兼容汉字
+            return true
+        default:
+            return false
+        }
     }
 
     private static func isCJK(_ scalar: Unicode.Scalar) -> Bool {

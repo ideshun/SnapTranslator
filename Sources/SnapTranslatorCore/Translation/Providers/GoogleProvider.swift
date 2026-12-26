@@ -44,6 +44,40 @@ public struct GoogleProvider: TranslationProviding {
         return result
     }
 
+    /// 批量 1:1 翻译：优先单次换行拼接请求，若长度过长或返回行数发生偏移则二分递归直至严格对齐
+    public func translateBatch(
+        _ texts: [String],
+        from source: Language?,
+        to target: Language,
+        style: TranslationStyle
+    ) async throws -> [String] {
+        guard !texts.isEmpty else { return [] }
+        if texts.count == 1 {
+            return [try await translate(texts[0], from: source, to: target, style: style)]
+        }
+
+        let sanitized = texts.map {
+            $0.replacingOccurrences(of: "\r\n", with: " ")
+              .replacingOccurrences(of: "\n", with: " ")
+        }
+        let joined = sanitized.joined(separator: "\n")
+        if joined.count <= 1600 {
+            let translated = try await translate(joined, from: source, to: target, style: style)
+            let parts = translated.components(separatedBy: "\n")
+            if parts.count == texts.count {
+                return zip(texts, parts).map { orig, part in
+                    let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? orig : trimmed
+                }
+            }
+        }
+
+        let mid = texts.count / 2
+        let left = try await translateBatch(Array(texts[..<mid]), from: source, to: target, style: style)
+        let right = try await translateBatch(Array(texts[mid...]), from: source, to: target, style: style)
+        return left + right
+    }
+
     /// 解析嵌套数组响应：[[["译文","原文",null,null,10],...],...]
     public static func parse(_ data: Data) -> String? {
         guard let top = try? JSONSerialization.jsonObject(with: data) as? [Any],

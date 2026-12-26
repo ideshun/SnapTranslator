@@ -16,6 +16,7 @@ public struct TranslationService: Sendable {
         public var offlineOnly: Bool
         public var style: TranslationStyle
         public var useCache: Bool
+        public var allowFallback: Bool
 
         public init(
             primary: PrimaryEngine,
@@ -26,7 +27,8 @@ public struct TranslationService: Sendable {
             proxy: EngineProxySettings? = nil,
             offlineOnly: Bool = false,
             style: TranslationStyle = .general,
-            useCache: Bool = true
+            useCache: Bool = true,
+            allowFallback: Bool = true
         ) {
             self.primary = primary
             self.aiProfile = aiProfile
@@ -37,6 +39,7 @@ public struct TranslationService: Sendable {
             self.offlineOnly = offlineOnly
             self.style = style
             self.useCache = useCache
+            self.allowFallback = allowFallback
         }
     }
 
@@ -74,6 +77,8 @@ public struct TranslationService: Sendable {
         let cacheKey = TranslationCache.makeKey(
             engine: config.primary,
             profileID: config.aiProfile.id,
+            model: config.aiProfile.model,
+            baseURL: config.aiProfile.baseURL,
             source: source,
             target: target,
             style: config.style,
@@ -100,7 +105,12 @@ public struct TranslationService: Sendable {
 
         for provider in candidates {
             try Task.checkCancellation()
-            guard provider.isAvailable else { continue }
+            guard provider.isAvailable else {
+                if !config.allowFallback {
+                    failures.append("\(provider.name) 未配置或不可用")
+                }
+                continue
+            }
 
             if breaker.isBlocked(provider.providerID, source: source, target: target) {
                 failedNames.append(provider.name)
@@ -162,26 +172,134 @@ public struct TranslationService: Sendable {
             }
             throw TranslationError.allFailed(failures)
         }
+        if !config.allowFallback && failures.isEmpty && candidates.isEmpty {
+            throw TranslationError.invalidConfiguration("\(config.primary.shortName) 在当前系统或配置下不可用")
+        }
         throw TranslationError.allFailed(failures)
     }
 
-    /// 1:1 覆盖模式块级精准翻译（优先用可用 AI 引擎编号块协议，确保每块一一对应）
+    /// 1:1 覆盖模式块级精准翻译（全引擎统一支持：遵守优先级/纯离线模式/熔断器/取消传播，并自动跳过纯数字/符号徽章）
     public func translateBlocks(
         _ blocks: [String],
         from source: Language?,
         to target: Language
-    ) async -> [String]? {
-        guard !config.offlineOnly, blocks.count > 1 else { return nil }
-        let ai = makeOpenAIProvider()
-        guard ai.isAvailable else { return nil }
-        do {
-            return try await withTimeout(seconds: engineTimeoutSeconds) {
-                try await ai.translateBlocks(blocks, from: source, to: target, style: config.style)
-            }
-        } catch {
-            AppLogger.translation.debug("块级翻译回退为常规排版: \(error.localizedDescription, privacy: .public)")
-            return nil
+    ) async throws -> BlockTranslationOutcome {
+        guard !blocks.isEmpty else {
+            return BlockTranslationOutcome(blocks: [], provider: "无需翻译")
         }
+        if let source, source == target {
+            return BlockTranslationOutcome(blocks: blocks, provider: "无需翻译")
+        }
+
+        var translatableIndices: [Int] = []
+        var mutableTranslatableTexts: [String] = []
+        for (idx, text) in blocks.enumerated() where OCRLayoutAnalyzer.isTranslatable(text) {
+            translatableIndices.append(idx)
+            mutableTranslatableTexts.append(text)
+        }
+        let translatableTexts = mutableTranslatableTexts
+        guard !translatableTexts.isEmpty else {
+            return BlockTranslationOutcome(blocks: blocks, provider: "无需翻译")
+        }
+
+        let cacheKey = TranslationCache.makeKey(
+            engine: config.primary,
+            profileID: config.aiProfile.id,
+            model: config.aiProfile.model,
+            baseURL: config.aiProfile.baseURL,
+            source: source,
+            target: target,
+            style: config.style,
+            offlineOnly: config.offlineOnly,
+            text: "blocks:\(translatableTexts.joined(separator: "\u{001E}"))"
+        )
+        if config.useCache,
+           let cached = cache.get(cacheKey),
+           let data = cached.translation.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String].self, from: data),
+           decoded.count == translatableTexts.count {
+            let merged = Self.mergeTranslatedSubset(decoded, indices: translatableIndices, into: blocks)
+            return BlockTranslationOutcome(
+                blocks: merged,
+                provider: cached.provider,
+                fallbackNotice: nil,
+                fromCache: true
+            )
+        }
+
+        let candidates = buildProviders()
+        if config.offlineOnly && candidates.isEmpty {
+            throw TranslationError.offlineModeUnavailable
+        }
+
+        var failures: [String] = []
+        var failedNames: [String] = []
+        let timeoutSeconds = min(45.0, max(engineTimeoutSeconds, Double(translatableTexts.count) * 3.0))
+
+        for provider in candidates {
+            try Task.checkCancellation()
+            guard provider.isAvailable else { continue }
+
+            if breaker.isBlocked(provider.providerID, source: source, target: target) {
+                failedNames.append(provider.name)
+                failures.append("\(provider.name)：近期失败，已熔断跳过")
+                continue
+            }
+
+            do {
+                let translatedSubset = try await withTimeout(seconds: timeoutSeconds) {
+                    try await provider.translateBatch(translatableTexts, from: source, to: target, style: config.style)
+                }
+                guard translatedSubset.count == translatableTexts.count else {
+                    throw TranslationError.emptyResponse
+                }
+
+                breaker.recordSuccess(provider.providerID, source: source, target: target)
+                if config.useCache,
+                   let data = try? JSONEncoder().encode(translatedSubset),
+                   let json = String(data: data, encoding: .utf8) {
+                    cache.set(cacheKey, translation: json, provider: provider.name)
+                }
+
+                let merged = Self.mergeTranslatedSubset(translatedSubset, indices: translatableIndices, into: blocks)
+                let fallback: String? = failedNames.isEmpty
+                    ? nil
+                    : "\(failedNames.joined(separator: "、"))不可用，已降级到 \(provider.name)"
+                return BlockTranslationOutcome(
+                    blocks: merged,
+                    provider: provider.name,
+                    fallbackNotice: fallback,
+                    fromCache: false
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let pairScoped = Self.isLanguagePairScopedError(error)
+                breaker.recordFailure(provider.providerID, source: source, target: target, languagePairScoped: pairScoped)
+                failedNames.append(provider.name)
+                failures.append("\(provider.name)：\(error.localizedDescription)")
+            }
+        }
+
+        if config.offlineOnly && failures.isEmpty {
+            throw TranslationError.offlineModeUnavailable
+        }
+        throw TranslationError.allFailed(failures)
+    }
+
+    private static func mergeTranslatedSubset(
+        _ translatedSubset: [String],
+        indices: [Int],
+        into originalBlocks: [String]
+    ) -> [String] {
+        var result = originalBlocks
+        for (offset, originalIdx) in indices.enumerated() where originalIdx < result.count {
+            let value = translatedSubset[offset]
+            if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                result[originalIdx] = value
+            }
+        }
+        return result
     }
 
     /// 轻量 AI 划词速释
@@ -198,7 +316,7 @@ public struct TranslationService: Sendable {
         }
     }
 
-    /// 使用指定单个引擎进行副引擎对比翻译（不走完整降级链，清晰展示指定引擎输出）
+    /// 使用指定单个引擎进行副引擎对比翻译（严格不走降级链，清晰展示指定引擎输出或错误）
     public func translateWithSpecificEngine(
         _ engine: PrimaryEngine,
         text: String,
@@ -210,11 +328,13 @@ public struct TranslationService: Sendable {
         }
         var subConfig = config
         subConfig.primary = engine
+        subConfig.allowFallback = (engine == .auto)
         let subService = TranslationService(
             config: subConfig,
             cache: cache,
             breaker: breaker,
-            sessionPool: sessionPool
+            sessionPool: sessionPool,
+            customProviders: customProviders
         )
         return try await subService.translate(text, from: source, to: target)
     }
@@ -236,7 +356,11 @@ public struct TranslationService: Sendable {
 
     private func buildProviders() -> [TranslationProviding] {
         if let customProviders {
-            return config.offlineOnly ? customProviders.filter { !$0.requiresNetwork } : customProviders
+            let filtered = config.offlineOnly ? customProviders.filter { !$0.requiresNetwork } : customProviders
+            if !config.allowFallback && config.primary != .auto {
+                return filtered.filter { $0.providerID == config.primary.rawValue || ($0.providerID.hasPrefix("openai:") && config.primary == .openai) }
+            }
+            return filtered
         }
 
         let session = sessionPool.session(for: config.proxy)
@@ -248,6 +372,22 @@ public struct TranslationService: Sendable {
         // 纯离线隐私模式：仅放行 Apple 本地离线引擎，绝不构造任何网络引擎
         if config.offlineOnly {
             return apple.map { [$0] } ?? []
+        }
+
+        // 严格单引擎模式（如双引擎并排对比副引擎）：绝不降级到其他引擎
+        if !config.allowFallback && config.primary != .auto {
+            switch config.primary {
+            case .apple:
+                return apple.map { [$0] } ?? []
+            case .openai:
+                return [makeOpenAIProvider()]
+            case .deepl:
+                return [DeepLProvider(apiKey: config.deeplAPIKey, session: session)]
+            case .google:
+                return [GoogleProvider(session: session)]
+            case .auto:
+                break
+            }
         }
 
         let openai = makeOpenAIProvider()

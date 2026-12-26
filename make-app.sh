@@ -38,8 +38,9 @@ else
     echo "!! 未找到 $ICON_SRC，跳过程序坞图标生成"
 fi
 
-echo "==> ad hoc 签名"
-codesign --force --sign - "$APP"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+echo "==> 签名（identity=${SIGN_IDENTITY}）"
+codesign --force --sign "$SIGN_IDENTITY" "$APP"
 
 echo "==> 校验"
 codesign --verify --verbose "$APP"

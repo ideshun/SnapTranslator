@@ -46,15 +46,22 @@ public struct OCRBlock: Identifiable, Equatable, Sendable {
 public struct OCRResult: Sendable {
     public let lines: [OCRLine]
     public let blocks: [OCRBlock]
+    /// 可选复用的 RGBA 像素采样器（供 1:1 渲染直接复用，避免二次构造大图缓冲）
+    public let sampler: ImageTranslationRenderer.NormalizedRGBASampler?
 
-    public init(lines: [OCRLine], blocks: [OCRBlock]? = nil) {
+    public init(
+        lines: [OCRLine],
+        blocks: [OCRBlock]? = nil,
+        sampler: ImageTranslationRenderer.NormalizedRGBASampler? = nil
+    ) {
         self.lines = lines
-        self.blocks = blocks ?? OCRLayoutAnalyzer.analyze(lines)
+        self.blocks = blocks ?? OCRLayoutAnalyzer.analyze(lines, sampler: sampler)
+        self.sampler = sampler
     }
 
-    /// 原始按行拼接文本
+    /// 原始按行拼接文本（按标准阅读顺序：自上而下，同行自左向右）
     public var rawText: String {
-        lines.map(\.text).joined(separator: "\n")
+        OCRLayoutAnalyzer.sortReadingOrder(lines).map(\.text).joined(separator: "\n")
     }
 
     /// 智能段落合并后的文本（消除 PDF/网页硬断行与英文连字符断裂）

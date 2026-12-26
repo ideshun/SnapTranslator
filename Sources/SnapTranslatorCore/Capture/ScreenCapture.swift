@@ -24,28 +24,47 @@ public enum ScreenCapture {
                 ? content.applications.filter { $0.processID == ownPID }
                 : []
 
-            var snapshots: [CGDirectDisplayID: CGImage] = [:]
-            for display in content.displays {
-                let filter = SCContentFilter(
-                    display: display,
-                    excludingApplications: excludedApps,
-                    exceptingWindows: []
-                )
-                let config = SCStreamConfiguration()
-                let scale = backingScaleFactor(for: display.displayID)
-                config.width = Int(CGFloat(display.width) * scale)
-                config.height = Int(CGFloat(display.height) * scale)
-                config.showsCursor = false
-                config.capturesAudio = false
-
-                if let cgImage = try? await SCScreenshotManager.captureImage(
-                    contentFilter: filter,
-                    configuration: config
-                ) {
-                    snapshots[display.displayID] = cgImage
+            // 预先在主线程读取各显示器缩放因子，避免子任务并发访问 NSScreen.screens
+            let displayIDs = content.displays.map(\.displayID)
+            let scaleMap = await MainActor.run {
+                var map: [CGDirectDisplayID: CGFloat] = [:]
+                for id in displayIDs {
+                    map[id] = backingScaleFactor(for: id)
                 }
+                return map
             }
-            return snapshots
+
+            return await withTaskGroup(of: (CGDirectDisplayID, CGImage?).self) { group in
+                for display in content.displays {
+                    let scale = scaleMap[display.displayID] ?? 2.0
+                    group.addTask {
+                        let filter = SCContentFilter(
+                            display: display,
+                            excludingApplications: excludedApps,
+                            exceptingWindows: []
+                        )
+                        let config = SCStreamConfiguration()
+                        config.width = max(1, Int((CGFloat(display.width) * scale).rounded()))
+                        config.height = max(1, Int((CGFloat(display.height) * scale).rounded()))
+                        config.showsCursor = false
+                        config.capturesAudio = false
+
+                        let cgImage = try? await SCScreenshotManager.captureImage(
+                            contentFilter: filter,
+                            configuration: config
+                        )
+                        return (display.displayID, cgImage)
+                    }
+                }
+
+                var snapshots: [CGDirectDisplayID: CGImage] = [:]
+                for await (displayID, image) in group {
+                    if let image {
+                        snapshots[displayID] = image
+                    }
+                }
+                return snapshots
+            }
         } catch {
             AppLogger.capture.warning("ScreenCaptureKit 全屏抓取失败: \(error.localizedDescription, privacy: .public)")
             return [:]

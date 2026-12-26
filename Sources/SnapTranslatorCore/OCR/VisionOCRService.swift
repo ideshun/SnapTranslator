@@ -41,7 +41,9 @@ public final class VisionOCRService: Sendable {
                         boundingBox: observation.boundingBox
                     )
                 }
-                continuation.resume(returning: OCRResult(lines: lines))
+                let sampler = ImageTranslationRenderer.NormalizedRGBASampler(cgImage: cgImage)
+                let blocks = OCRLayoutAnalyzer.analyze(lines, sampler: sampler)
+                continuation.resume(returning: OCRResult(lines: lines, blocks: blocks, sampler: sampler))
             }
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true

@@ -47,7 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(true, forKey: "st.hasLaunched")
         panelController.show(near: nil)
         NSApp.activate(ignoringOtherApps: true)
-        translationHost.show()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        settings.flushPendingKeychainWrites()
+        historyStore.flush()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -462,7 +466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "好的")
             alert.runModal()
         }
-        translationHost.hide()
+        translationHost.hide(cancelPending: false)
     }
 
     private func notifyPermissionDenied() {

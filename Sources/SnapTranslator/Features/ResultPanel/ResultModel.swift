@@ -62,6 +62,8 @@ final class ResultModel: ObservableObject {
 
     /// OCR 识别到的行与坐标（供 1:1 渲染与持久化历史回看）
     @Published var ocrLines: [OCRLine] = []
+    /// 当前生效的视觉段落块（随智能段落合并开关与图片感知分析同步）
+    @Published var ocrBlocks: [OCRBlock] = []
 
     /// 异步渲染产出的 1:1 覆盖译文图（彻底离开 SwiftUI body 同步路径）
     @Published var renderedCoverImage: NSImage?
@@ -82,6 +84,8 @@ final class ResultModel: ObservableObject {
 
     private var noticeClearTask: Task<Void, Never>?
     private var renderCoverTask: Task<Void, Never>?
+    /// 复用当前图片在 OCR 阶段构建的 RGBA 像素采样器，避免 1:1 渲染时重复拷贝大图缓冲
+    private var currentSampler: ImageTranslationRenderer.NormalizedRGBASampler?
 
     var hasContent: Bool {
         image != nil || !sourceText.isEmpty || !translatedText.isEmpty
@@ -125,12 +129,15 @@ final class ResultModel: ObservableObject {
         smartOCRText = result.smartMergedText
         sourceText = result.text(smartMerge: smartMerge)
         ocrLines = result.lines
+        ocrBlocks = smartMerge ? result.blocks : OCRLayoutAnalyzer.singleLineBlocks(from: result.lines)
+        currentSampler = result.sampler
         phase = .translating
     }
 
     func finished(
         outcome: TranslationOutcome,
         source: Language?,
+        ocrBlocks: [OCRBlock]? = nil,
         translatedBlocks: [String]? = nil,
         preserveTab: Bool = false
     ) {
@@ -138,6 +145,9 @@ final class ResultModel: ObservableObject {
         providerName = outcome.provider
         fromCache = outcome.fromCache
         sourceLanguage = source
+        if let ocrBlocks {
+            self.ocrBlocks = ocrBlocks
+        }
         self.translatedBlocks = translatedBlocks
         isLiveTranslating = false
         phase = .done
@@ -186,7 +196,9 @@ final class ResultModel: ObservableObject {
         let pointSize = image.size
         let translation = translatedText
         let lines = ocrLines
-        let blocks = translatedBlocks
+        let blocksSnapshot = ocrBlocks
+        let transBlocks = translatedBlocks
+        let samplerSnapshot = currentSampler
         let targetImageID = imageID
 
         isRenderingCover = true
@@ -197,7 +209,9 @@ final class ResultModel: ObservableObject {
                     pointSize: pointSize,
                     translation: translation,
                     ocrLines: lines,
-                    translatedBlocks: blocks
+                    ocrBlocks: blocksSnapshot.isEmpty ? nil : blocksSnapshot,
+                    translatedBlocks: transBlocks,
+                    sampler: samplerSnapshot
                 )
             }.value
             guard !Task.isCancelled, let self, self.imageID == targetImageID else { return }
@@ -232,6 +246,8 @@ final class ResultModel: ObservableObject {
         leftSelectedText = ""
         notice = nil
         ocrLines = []
+        ocrBlocks = []
+        currentSampler = nil
         compareTranslatedText = ""
         compareProviderName = ""
         isCompareTranslating = false

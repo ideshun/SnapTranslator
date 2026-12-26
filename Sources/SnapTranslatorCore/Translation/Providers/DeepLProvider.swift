@@ -1,6 +1,6 @@
 import Foundation
 
-/// DeepL API v2（使用官方推荐的 Authorization Header + JSON 请求体，区分 ZH-HANS/ZH-HANT）
+/// DeepL API v2（使用官方推荐的 Authorization Header + JSON 请求体，区分 ZH-HANS/ZH-HANT；原生支持数组批量 1:1 翻译）
 public struct DeepLProvider: TranslationProviding {
     public let name = "DeepL"
     public let providerID = "deepl"
@@ -24,6 +24,37 @@ public struct DeepLProvider: TranslationProviding {
         to target: Language,
         style: TranslationStyle
     ) async throws -> String {
+        let items = try await performTranslateRequest(texts: [text], from: source, to: target)
+        guard let first = items.first, !first.isEmpty else {
+            throw TranslationError.emptyResponse
+        }
+        return first
+    }
+
+    public func translateBatch(
+        _ texts: [String],
+        from source: Language?,
+        to target: Language,
+        style: TranslationStyle
+    ) async throws -> [String] {
+        guard !texts.isEmpty else { return [] }
+        if texts.count == 1 {
+            return [try await translate(texts[0], from: source, to: target, style: style)]
+        }
+        let translated = try await performTranslateRequest(texts: texts, from: source, to: target)
+        guard translated.count == texts.count else {
+            throw TranslationError.emptyResponse
+        }
+        return zip(texts, translated).map { orig, item in
+            item.isEmpty ? orig : item
+        }
+    }
+
+    private func performTranslateRequest(
+        texts: [String],
+        from source: Language?,
+        to target: Language
+    ) async throws -> [String] {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -31,7 +62,7 @@ public struct DeepLProvider: TranslationProviding {
         request.timeoutInterval = engineTimeoutSeconds
 
         var payload: [String: Any] = [
-            "text": [text],
+            "text": texts,
             "target_lang": target.deeplTargetCode,
         ]
         if let source {
@@ -49,12 +80,11 @@ public struct DeepLProvider: TranslationProviding {
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let translations = json["translations"] as? [[String: Any]],
-              let translated = translations.first?["text"] as? String,
-              !translated.isEmpty
+              !translations.isEmpty
         else {
             throw TranslationError.emptyResponse
         }
-        return translated
+        return translations.map { ($0["text"] as? String) ?? "" }
     }
 
     private static func parseErrorMessage(_ data: Data) -> String? {

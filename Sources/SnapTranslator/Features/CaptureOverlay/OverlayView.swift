@@ -6,6 +6,8 @@ final class OverlaySessionState: ObservableObject {
     @Published var action: CaptureAction
     @Published var refineMode: Bool
     @Published var lockedSelection: CGRect?
+    /// 顶部模式坞的实际布局框（SwiftUI 局部左上角坐标系，供 OverlayWindow 精准避让点击）
+    var topModeBarFrame: CGRect = .zero
 
     init(action: CaptureAction, refineMode: Bool) {
         self.action = action
@@ -152,8 +154,20 @@ struct OverlayView: View {
 
             // ⑤ 顶部毛玻璃模式坞
             topModeBar
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear {
+                                state.topModeBarFrame = geo.frame(in: .named("overlaySpace"))
+                            }
+                            .onChange(of: geo.frame(in: .named("overlaySpace"))) { _, frame in
+                                state.topModeBarFrame = frame
+                            }
+                    }
+                )
                 .position(x: screenFrame.width / 2, y: 36)
         }
+        .coordinateSpace(name: "overlaySpace")
     }
 
     private var topModeBar: some View {

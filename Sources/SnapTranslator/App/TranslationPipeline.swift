@@ -1,5 +1,31 @@
 import AppKit
+import os
 import SnapTranslatorCore
+
+/// 线程安全的流式刷新节流器（避免每个 SSE token 都派发主线程重绘）
+private final class StreamThrottler: Sendable {
+    private struct State: Sendable {
+        var lastEmit: ContinuousClock.Instant?
+    }
+
+    private let interval: Duration
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(milliseconds: Int = 40) {
+        self.interval = .milliseconds(milliseconds)
+    }
+
+    func shouldEmit() -> Bool {
+        let now = ContinuousClock.now
+        return state.withLock { state in
+            if let last = state.lastEmit, last.duration(to: now) < interval {
+                return false
+            }
+            state.lastEmit = now
+            return true
+        }
+    }
+}
 
 /// 统一翻译编排管线：
 /// 彻底取代旧版 AppDelegate 中 4 套重复的翻译实现，统一收敛：
@@ -25,7 +51,12 @@ final class TranslationPipeline {
     private var activeCompareTask: Task<Void, Never>?
     private var activeExplainTask: Task<Void, Never>?
     private var liveDebounceTask: Task<Void, Never>?
-    private var activeHostCount = 0
+
+    /// 递增世代计数：杜绝 SSE 流式分片/异步回调在取消后覆盖新结果
+    private var ocrGeneration: UInt64 = 0
+    private var translationGeneration: UInt64 = 0
+    private var compareGeneration: UInt64 = 0
+    private var explainGeneration: UInt64 = 0
 
     init(
         settings: SettingsStore,
@@ -55,12 +86,14 @@ final class TranslationPipeline {
         let preferredLang = sessionSourceOverride ?? settings.persistentSourceLanguage
         let languages = VisionOCRService.recognitionLanguages(preferring: preferredLang)
         let smartMerge = settings.ocrSmartMerge
+        ocrGeneration &+= 1
+        let gen = ocrGeneration
 
         activeOCRTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let result = try await self.ocrService.recognize(image, languages: languages)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.ocrGeneration == gen else { return }
                 let text = result.text(smartMerge: smartMerge)
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     self.model.failed("未识别到文字，请调整选区后重试")
@@ -78,7 +111,7 @@ final class TranslationPipeline {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.ocrGeneration == gen else { return }
                 self.model.failed("OCR 失败：\(error.localizedDescription)")
             }
         }
@@ -160,6 +193,7 @@ final class TranslationPipeline {
         if let ocr = lastOCRResult {
             let nextText = ocr.text(smartMerge: settings.ocrSmartMerge)
             model.sourceText = nextText
+            model.ocrBlocks = settings.ocrSmartMerge ? ocr.blocks : OCRLayoutAnalyzer.singleLineBlocks(from: ocr.lines)
             retranslateCurrent()
         }
     }
@@ -216,7 +250,8 @@ final class TranslationPipeline {
             runImageTranslation(text: trimmed, ocrResult: ocr, image: image, preserveTab: true, addHistory: false)
         } else if let image = model.image {
             model.phase = .translating
-            let ocr = OCRResult(lines: model.ocrLines)
+            let blocks = OCRLayoutAnalyzer.analyze(model.ocrLines, cgImage: image.cgImageFast)
+            let ocr = OCRResult(lines: model.ocrLines, blocks: blocks)
             runImageTranslation(text: trimmed, ocrResult: ocr, image: image, preserveTab: true, addHistory: false)
         } else {
             runTextTranslation(text: trimmed, isLive: model.phase == .idle)
@@ -240,9 +275,6 @@ final class TranslationPipeline {
             )
         }
 
-        beginHostUsage()
-        defer { endHostUsage() }
-
         let service = makeService()
         do {
             let outcome = try await service.translate(trimmed, from: resolved.source, to: resolved.target)
@@ -260,18 +292,20 @@ final class TranslationPipeline {
 
         let target = model.targetLanguage
         model.quickExplain = .init(phrase: trimmed, content: "", isLoading: true, errorMessage: nil)
+        explainGeneration &+= 1
+        let gen = explainGeneration
 
         let service = makeService()
         activeExplainTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let explanation = try await service.quickExplain(phrase: trimmed, context: context, target: target)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.explainGeneration == gen else { return }
                 self.model.quickExplain = .init(phrase: trimmed, content: explanation, isLoading: false, errorMessage: nil)
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.explainGeneration == gen else { return }
                 self.model.quickExplain = .init(
                     phrase: trimmed,
                     content: "",
@@ -283,6 +317,10 @@ final class TranslationPipeline {
     }
 
     func cancelOngoingWork() {
+        ocrGeneration &+= 1
+        translationGeneration &+= 1
+        compareGeneration &+= 1
+        explainGeneration &+= 1
         liveDebounceTask?.cancel()
         activeOCRTask?.cancel()
         activeTranslateTask?.cancel()
@@ -319,6 +357,10 @@ final class TranslationPipeline {
         addHistory: Bool
     ) {
         activeTranslateTask?.cancel()
+        translationGeneration &+= 1
+        let gen = translationGeneration
+        let throttler = StreamThrottler(milliseconds: 40)
+
         let resolved = resolveLanguages(for: text)
         model.sourceLanguage = resolved.source
         model.targetLanguage = resolved.target
@@ -329,34 +371,33 @@ final class TranslationPipeline {
         )
 
         let service = makeService()
-        let blockTexts = ocrResult.blocks.map(\.mergedText)
+        let renderBlocks = settings.ocrSmartMerge
+            ? ocrResult.blocks
+            : OCRLayoutAnalyzer.singleLineBlocks(from: ocrResult.lines)
+        let blockTexts = renderBlocks.map(\.mergedText)
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedOCRText = ocrResult.text(smartMerge: settings.ocrSmartMerge).trimmingCharacters(in: .whitespacesAndNewlines)
+        let useBlockAligned = renderBlocks.count >= 2 && trimmedText == expectedOCRText
 
         if model.compareEnabled {
             runCompareTranslation(text: text, source: resolved.source, target: resolved.target)
         }
 
-        beginHostUsage()
         activeTranslateTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.endHostUsage() }
             do {
-                // 若有多个视觉段落块且 AI 引擎可用，优先走编号块翻译，既拿到完整译文又获得 1:1 块级精准映射
                 var alignedBlocks: [String]?
                 let outcome: TranslationOutcome
-                let effectiveEngine = self.model.engineOverride ?? self.settings.primaryEngine
-                let prefersAIBlocks = !self.settings.offlineOnlyMode
-                    && self.settings.hasConfiguredAI
-                    && (effectiveEngine == .openai || effectiveEngine == .auto)
-                    && blockTexts.count >= 2 && blockTexts.count <= 24
 
-                if prefersAIBlocks,
-                   let blocksResult = await service.translateBlocks(blockTexts, from: resolved.source, to: resolved.target) {
-                    alignedBlocks = blocksResult
+                if useBlockAligned {
+                    let blockOutcome = try await service.translateBlocks(blockTexts, from: resolved.source, to: resolved.target)
+                    alignedBlocks = blockOutcome.blocks
+                    let separator = self.settings.ocrSmartMerge ? "\n\n" : "\n"
                     outcome = TranslationOutcome(
-                        translation: blocksResult.joined(separator: "\n\n"),
-                        provider: self.settings.activeAIProfile.name,
-                        fallbackNotice: nil,
-                        fromCache: false
+                        translation: blockOutcome.blocks.joined(separator: separator),
+                        provider: blockOutcome.provider,
+                        fallbackNotice: blockOutcome.fallbackNotice,
+                        fromCache: blockOutcome.fromCache
                     )
                 } else {
                     outcome = try await service.translate(
@@ -364,18 +405,23 @@ final class TranslationPipeline {
                         from: resolved.source,
                         to: resolved.target,
                         onPartial: { [weak self] partial in
+                            guard throttler.shouldEmit() else { return }
                             Task { @MainActor [weak self] in
-                                guard let self, !Task.isCancelled else { return }
+                                guard let self, self.translationGeneration == gen else { return }
                                 self.model.translatedText = partial
                             }
                         }
                     )
+                    if renderBlocks.count == 1 && trimmedText == expectedOCRText {
+                        alignedBlocks = [outcome.translation]
+                    }
                 }
 
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.translationGeneration == gen else { return }
                 self.model.finished(
                     outcome: outcome,
                     source: resolved.source,
+                    ocrBlocks: useBlockAligned || renderBlocks.count == 1 ? renderBlocks : nil,
                     translatedBlocks: alignedBlocks,
                     preserveTab: preserveTab
                 )
@@ -394,7 +440,7 @@ final class TranslationPipeline {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.translationGeneration == gen else { return }
                 self.model.failed("翻译失败：\(error.localizedDescription)")
             }
         }
@@ -402,6 +448,10 @@ final class TranslationPipeline {
 
     private func runTextTranslation(text: String, isLive: Bool, addHistory: Bool = false) {
         activeTranslateTask?.cancel()
+        translationGeneration &+= 1
+        let gen = translationGeneration
+        let throttler = StreamThrottler(milliseconds: 40)
+
         let resolved = resolveLanguages(for: text)
         model.sourceLanguage = resolved.source
         model.targetLanguage = resolved.target
@@ -412,23 +462,22 @@ final class TranslationPipeline {
         }
 
         let service = makeService()
-        beginHostUsage()
         activeTranslateTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.endHostUsage() }
             do {
                 let outcome = try await service.translate(
                     text,
                     from: resolved.source,
                     to: resolved.target,
                     onPartial: { [weak self] partial in
+                        guard throttler.shouldEmit() else { return }
                         Task { @MainActor [weak self] in
-                            guard let self, !Task.isCancelled else { return }
+                            guard let self, self.translationGeneration == gen else { return }
                             self.model.translatedText = partial
                         }
                     }
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.translationGeneration == gen else { return }
                 self.model.translatedText = outcome.translation
                 self.model.providerName = outcome.provider
                 self.model.fromCache = outcome.fromCache
@@ -454,7 +503,7 @@ final class TranslationPipeline {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.translationGeneration == gen else { return }
                 self.model.isLiveTranslating = false
                 if isLive {
                     self.model.showNotice("实时翻译失败：\(error.localizedDescription)", kind: .error, duration: 4.5)
@@ -467,41 +516,29 @@ final class TranslationPipeline {
 
     private func runCompareTranslation(text: String, source: Language?, target: Language) {
         activeCompareTask?.cancel()
+        compareGeneration &+= 1
+        let gen = compareGeneration
         let secondary = settings.compareSecondaryEngine
         model.isCompareTranslating = true
         model.compareError = nil
         model.compareProviderName = secondary == .openai ? settings.activeAIProfile.name : secondary.shortName
 
         let service = makeService()
-        beginHostUsage()
         activeCompareTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.endHostUsage() }
             do {
                 let outcome = try await service.translateWithSpecificEngine(secondary, text: text, from: source, to: target)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.compareGeneration == gen else { return }
                 self.model.compareTranslatedText = outcome.translation
                 self.model.compareProviderName = outcome.provider
                 self.model.isCompareTranslating = false
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.compareGeneration == gen else { return }
                 self.model.compareError = error.localizedDescription
                 self.model.isCompareTranslating = false
             }
-        }
-    }
-
-    private func beginHostUsage() {
-        activeHostCount += 1
-        translationHost.show()
-    }
-
-    private func endHostUsage() {
-        activeHostCount = max(0, activeHostCount - 1)
-        if activeHostCount == 0 {
-            translationHost.hide()
         }
     }
 }

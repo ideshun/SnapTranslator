@@ -27,6 +27,13 @@ public protocol TranslationProviding: Sendable {
         style: TranslationStyle,
         onPartial: @escaping @Sendable (String) -> Void
     ) async throws -> String
+
+    func translateBatch(
+        _ texts: [String],
+        from source: Language?,
+        to target: Language,
+        style: TranslationStyle
+    ) async throws -> [String]
 }
 
 public extension TranslationProviding {
@@ -48,6 +55,29 @@ public extension TranslationProviding {
         let result = try await translate(text, from: source, to: target, style: style)
         onPartial(result)
         return result
+    }
+
+    func translateBatch(
+        _ texts: [String],
+        from source: Language?,
+        to target: Language,
+        style: TranslationStyle
+    ) async throws -> [String] {
+        guard !texts.isEmpty else { return [] }
+        if texts.count == 1 {
+            return [try await translate(texts[0], from: source, to: target, style: style)]
+        }
+        var results: [String] = []
+        results.reserveCapacity(texts.count)
+        for text in texts {
+            try Task.checkCancellation()
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                results.append(text)
+            } else {
+                results.append(try await translate(text, from: source, to: target, style: style))
+            }
+        }
+        return results
     }
 }
 
@@ -120,9 +150,30 @@ public struct TranslationOutcome: Sendable, Equatable {
     }
 }
 
+/// 1:1 块级批量翻译完整结果
+public struct BlockTranslationOutcome: Sendable, Equatable {
+    public let blocks: [String]
+    public let provider: String
+    public let fallbackNotice: String?
+    public let fromCache: Bool
+
+    public init(
+        blocks: [String],
+        provider: String,
+        fallbackNotice: String? = nil,
+        fromCache: Bool = false
+    ) {
+        self.blocks = blocks
+        self.provider = provider
+        self.fallbackNotice = fallbackNotice
+        self.fromCache = fromCache
+    }
+}
+
 public enum TranslationError: LocalizedError, Sendable {
     case allFailed([String])
     case offlineModeUnavailable
+    case invalidConfiguration(String)
     case timeout
     case emptyResponse
     case rateLimited(String)
@@ -135,6 +186,8 @@ public enum TranslationError: LocalizedError, Sendable {
             return "全部引擎失败：\(detail)\n\n建议：\n1. 在设置 → 引擎中检查 AI API Key 并点击「测试连接」\n2. 在设置 → 引擎中下载 Apple 离线翻译语言包\n3. 确认网络连接或代理配置正常后重试"
         case .offlineModeUnavailable:
             return "已开启「纯离线隐私模式」，仅允许使用 Apple 本地翻译（需 macOS 15+ 并安装对应语言包）。如需使用云引擎，请在「设置 → 引擎」关闭纯离线模式。"
+        case .invalidConfiguration(let detail):
+            return detail
         case .timeout:
             return "请求超时（\(Int(engineTimeoutSeconds))秒），请检查网络连接后重试"
         case .emptyResponse:

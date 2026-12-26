@@ -8,7 +8,15 @@ public final class TranslationHostWindowController {
     public let anchor = TranslationAnchor()
     private var panel: NSPanel?
 
-    public init() {}
+    public init() {
+        anchor.onActivityChanged = { [weak self] active in
+            if active {
+                self?.show()
+            } else {
+                self?.hide(cancelPending: false)
+            }
+        }
+    }
 
     private func ensurePanel() -> NSPanel {
         if let panel { return panel }
@@ -46,9 +54,11 @@ public final class TranslationHostWindowController {
         panel.orderFront(nil)
     }
 
-    public func hide() {
+    public func hide(cancelPending: Bool = false) {
         panel?.orderOut(nil)
-        anchor.cancelAll()
+        if cancelPending {
+            anchor.cancelAll()
+        }
     }
 
     public func prepareLanguages(source: Language?, target: Language) async throws {

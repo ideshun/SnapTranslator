@@ -9,7 +9,7 @@ public struct OpenAICompatProvider: TranslationProviding {
     public let providerID: String
     public var supportsStreaming: Bool { true }
 
-    private let endpoint: URL
+    private let endpoint: URL?
     private let model: String
     private let apiKey: String
     private let requiresAPIKey: Bool
@@ -34,16 +34,23 @@ public struct OpenAICompatProvider: TranslationProviding {
     }
 
     public var isAvailable: Bool {
-        guard !model.isEmpty else { return false }
+        guard endpoint != nil, !model.isEmpty else { return false }
         return !requiresAPIKey || !apiKey.isEmpty
     }
 
-    public static func normalizeEndpoint(_ rawBaseURL: String) -> URL {
+    public static func normalizeEndpoint(_ rawBaseURL: String) -> URL? {
         let trimmed = rawBaseURL
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        guard !trimmed.isEmpty else { return nil }
         let normalized = trimmed.hasSuffix("/chat/completions") ? trimmed : trimmed + "/chat/completions"
-        return URL(string: normalized) ?? URL(string: "https://open.bigmodel.cn/api/paas/v4/chat/completions")!
+        guard let url = URL(string: normalized),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty
+        else { return nil }
+        return url
     }
 
     public func translate(
@@ -147,6 +154,61 @@ public struct OpenAICompatProvider: TranslationProviding {
         return Self.parseNumberedBlocks(raw, expectedCount: blocks.count)
     }
 
+    /// 1:1 批量块翻译：超过 20 块自动分批，若某批编号对齐失败自动二分或退化为逐条，保证长度严格 1:1 对齐
+    public func translateBatch(
+        _ texts: [String],
+        from source: Language?,
+        to target: Language,
+        style: TranslationStyle
+    ) async throws -> [String] {
+        guard !texts.isEmpty else { return [] }
+        if texts.count == 1 {
+            return [try await translate(texts[0], from: source, to: target, style: style)]
+        }
+
+        let batchSize = 20
+        var results: [String] = []
+        results.reserveCapacity(texts.count)
+        var start = 0
+        while start < texts.count {
+            try Task.checkCancellation()
+            let end = min(start + batchSize, texts.count)
+            let chunk = Array(texts[start..<end])
+            let chunkResults = try await translateBatchChunk(chunk, from: source, to: target, style: style)
+            results.append(contentsOf: chunkResults)
+            start = end
+        }
+        return results
+    }
+
+    private func translateBatchChunk(
+        _ chunk: [String],
+        from source: Language?,
+        to target: Language,
+        style: TranslationStyle
+    ) async throws -> [String] {
+        if chunk.count == 1 {
+            return [try await translate(chunk[0], from: source, to: target, style: style)]
+        }
+        if let parsed = try await translateBlocks(chunk, from: source, to: target, style: style),
+           parsed.count == chunk.count {
+            return parsed
+        }
+        if chunk.count > 2 {
+            let mid = chunk.count / 2
+            let left = try await translateBatchChunk(Array(chunk[..<mid]), from: source, to: target, style: style)
+            let right = try await translateBatchChunk(Array(chunk[mid...]), from: source, to: target, style: style)
+            return left + right
+        }
+        var sequential: [String] = []
+        sequential.reserveCapacity(chunk.count)
+        for item in chunk {
+            try Task.checkCancellation()
+            sequential.append(try await translate(item, from: source, to: target, style: style))
+        }
+        return sequential
+    }
+
     /// 轻量 AI 划词速释：音标/词性/核心释义/当前语境含义
     public func quickExplain(phrase: String, context: String, target: Language) async throws -> String {
         let systemPrompt = """
@@ -190,6 +252,9 @@ public struct OpenAICompatProvider: TranslationProviding {
     }
 
     private func buildRequest(systemPrompt: String, userContent: String, stream: Bool) throws -> URLRequest {
+        guard let endpoint else {
+            throw TranslationError.invalidConfiguration("\(name) 的 API Base URL 无效，请在「设置 → 引擎」检查端点地址（需为合法的 http/https URL）")
+        }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

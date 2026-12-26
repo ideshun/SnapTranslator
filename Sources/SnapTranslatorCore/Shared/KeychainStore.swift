@@ -12,11 +12,20 @@ public enum KeychainStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
         ]
-        SecItemDelete(baseQuery as CFDictionary)
-        guard !value.isEmpty else { return true }
-        var attributes = baseQuery
-        attributes[kSecValueData as String] = Data(value.utf8)
-        let status = SecItemAdd(attributes as CFDictionary, nil)
+        guard !value.isEmpty else {
+            SecItemDelete(baseQuery as CFDictionary)
+            return true
+        }
+        let encoded = Data(value.utf8)
+        let updateAttributes: [String: Any] = [
+            kSecValueData as String: encoded,
+        ]
+        var status = SecItemUpdate(baseQuery as CFDictionary, updateAttributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var addAttributes = baseQuery
+            addAttributes[kSecValueData as String] = encoded
+            status = SecItemAdd(addAttributes as CFDictionary, nil)
+        }
         guard status == errSecSuccess else {
             AppLogger.persistence.error("Keychain 写入失败 key=\(key, privacy: .public) status=\(status)")
             return false

@@ -62,10 +62,43 @@ public enum LanguageDetector {
         guard !sample.isEmpty else { return nil }
         let scalars = Array(sample.unicodeScalars)
 
-        if scalars.contains(where: isHangul) { return .ko }
-        if scalars.contains(where: isKana) { return .ja }
-        if scalars.contains(where: isHan) { return chineseVariant(sample) }
-        if scalars.contains(where: isCyrillic) { return cyrillicVariant(sample) }
+        var hangulCount = 0
+        var kanaCount = 0
+        var hanCount = 0
+        var cyrillicCount = 0
+        var latinCount = 0
+        for scalar in scalars {
+            if isHangul(scalar) {
+                hangulCount += 1
+            } else if isKana(scalar) {
+                kanaCount += 1
+            } else if isHan(scalar) {
+                hanCount += 1
+            } else if isCyrillic(scalar) {
+                cyrillicCount += 1
+            } else if isLatinLetter(scalar) {
+                latinCount += 1
+            }
+        }
+
+        let totalLinguistic = hangulCount + kanaCount + hanCount + cyrillicCount + latinCount
+        let minScriptRatio = 0.15
+
+        if totalLinguistic > 0 {
+            let total = Double(totalLinguistic)
+            if hangulCount > 0 && (latinCount == 0 || Double(hangulCount) / total >= minScriptRatio) {
+                return .ko
+            }
+            if kanaCount > 0 && (latinCount == 0 || Double(kanaCount + hanCount) / total >= minScriptRatio) {
+                return .ja
+            }
+            if hanCount > 0 && (latinCount == 0 || Double(hanCount) / total >= minScriptRatio) {
+                return chineseVariant(sample)
+            }
+            if cyrillicCount > 0 && (latinCount == 0 || Double(cyrillicCount) / total >= minScriptRatio) {
+                return cyrillicVariant(sample)
+            }
+        }
 
         let pureLetters = sample.unicodeScalars.filter { isPureAsciiLetter($0) }
         let lettersString = String(String.UnicodeScalarView(pureLetters)).lowercased()

@@ -85,6 +85,7 @@ public enum WindowSize: String, CaseIterable, Codable, Identifiable, Sendable {
 public final class SettingsStore: ObservableObject {
     private let defaults: UserDefaults
     private var keychainDebounceTasks: [String: Task<Void, Never>] = [:]
+    private var pendingKeychainValues: [String: String] = [:]
 
     // MARK: - 通用
 
@@ -438,11 +439,27 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
+    /// 立即同步写入所有防抖中的 Keychain 变更（供应用退出前调用，避免改完 Key 立刻 ⌘Q 丢失）
+    public func flushPendingKeychainWrites() {
+        for task in keychainDebounceTasks.values {
+            task.cancel()
+        }
+        keychainDebounceTasks.removeAll()
+        let pending = pendingKeychainValues
+        pendingKeychainValues.removeAll()
+        for (key, value) in pending {
+            KeychainStore.set(value, forKey: key)
+        }
+    }
+
     private func scheduleKeychainWrite(value: String, key: String) {
+        pendingKeychainValues[key] = value
         keychainDebounceTasks[key]?.cancel()
-        keychainDebounceTasks[key] = Task {
+        keychainDebounceTasks[key] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
+            self?.pendingKeychainValues.removeValue(forKey: key)
+            self?.keychainDebounceTasks.removeValue(forKey: key)
             KeychainStore.set(value, forKey: key)
         }
     }

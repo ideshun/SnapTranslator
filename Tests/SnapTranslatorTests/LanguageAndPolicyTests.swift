@@ -41,6 +41,12 @@ final class LanguageAndPolicyTests: XCTestCase {
         XCTAssertEqual(LanguageDetector.detect("do"), .en)
         XCTAssertEqual(LanguageDetector.detect("“old”"), .en)
         XCTAssertEqual(LanguageDetector.detect("ok"), .en)
+
+        // 混排文本：大段英文夹杂极少量中文注释不应误判为中文
+        let mixedEnglish = "const response = await fetchUserProfile(userId); // 注释\nif (!response.ok) throw new Error('Request failed');"
+        XCTAssertEqual(LanguageDetector.detect(mixedEnglish), .en)
+        // 纯中文或中文占比足够高时仍准确识别为中文
+        XCTAssertEqual(LanguageDetector.detect("使用 Swift 编写原生 macOS 应用"), .zhHans)
     }
 
     func testLanguagePolicyAutoFlipAndLocks() {

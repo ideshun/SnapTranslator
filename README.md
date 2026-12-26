@@ -36,7 +36,7 @@
 # 调试构建
 swift build --disable-sandbox
 
-# 运行 XCTest 单元测试套件（17 项覆盖语向策略、OCR 排版、1:1 渲染、取消/离线/熔断/缓存、持久化与无限历史保留）
+# 运行 XCTest 单元测试套件（26 项覆盖语向策略、混排检测、OCR 排版、CoreText 并发 1:1 渲染、取消/离线/副引擎不降级/熔断/缓存、持久化与无限历史保留）
 swift test --disable-sandbox
 
 # 运行 CLI 内建自测（33 项）

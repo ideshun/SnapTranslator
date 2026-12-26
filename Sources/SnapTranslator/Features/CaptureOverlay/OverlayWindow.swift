@@ -138,8 +138,16 @@ final class OverlayWindow: NSWindow {
     }
 
     private func isInTopModeBar(_ pointInWindow: NSPoint) -> Bool {
-        // 顶部模式条居中（距离顶部 64pt 内）
-        pointInWindow.y >= frame.height - 76 && abs(pointInWindow.x - frame.width / 2) < 260
+        let bar = state.topModeBarFrame
+        guard !bar.isEmpty else { return false }
+        // 将 SwiftUI 左上角坐标系转换为 AppKit 窗口左下角坐标系
+        let appKitRect = CGRect(
+            x: bar.minX,
+            y: frame.height - bar.maxY,
+            width: bar.width,
+            height: bar.height
+        ).insetBy(dx: -4, dy: -4)
+        return appKitRect.contains(pointInWindow)
     }
 
     private func handleRefineKeyDown(_ event: NSEvent) -> Bool {

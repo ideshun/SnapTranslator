@@ -157,10 +157,87 @@ final class TranslationAndPersistenceTests: XCTestCase {
         XCTAssertEqual(store.records.count, 3)
         XCTAssertTrue(store.records.contains(where: { $0.sourceText == "first" && $0.isStarred }))
 
-        // 重新从磁盘加载验证持久化
+        // 等待后台异步落盘完成后重新加载验证持久化
+        store.flush()
         let reloaded = HistoryStore(customDirectory: tempDir)
         XCTAssertEqual(reloaded.records.count, 3)
         XCTAssertTrue(reloaded.records.contains(where: { $0.sourceText == "first" && $0.isStarred }))
+    }
+
+    func testHistoryStoreRetinaDownsamplePreservesLogicalRatio() throws {
+        // 模拟 3200x1600 像素的 2x Retina 截图（逻辑点 1600x800）
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 3200, height: 1600, bitsPerComponent: 8,
+            bytesPerRow: 3200 * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ))
+        let cg = try XCTUnwrap(ctx.makeImage())
+        let downsampled = HistoryStore.downsampleIfNeeded(
+            cgImage: cg,
+            originalPointSize: NSSize(width: 1600, height: 800),
+            maxPixelSide: 1600
+        )
+        let outCG = try XCTUnwrap(downsampled.cgImageFast)
+        XCTAssertEqual(outCG.width, 1600)
+        XCTAssertEqual(outCG.height, 800)
+        XCTAssertEqual(downsampled.size.width, 800, accuracy: 0.5)
+        XCTAssertEqual(downsampled.size.height, 400, accuracy: 0.5)
+    }
+
+    func testOpenAINormalizeEndpointRejectsInvalidURLs() {
+        XCTAssertNil(OpenAICompatProvider.normalizeEndpoint(""))
+        XCTAssertNil(OpenAICompatProvider.normalizeEndpoint("   "))
+        XCTAssertNil(OpenAICompatProvider.normalizeEndpoint("not a url"))
+        XCTAssertNil(OpenAICompatProvider.normalizeEndpoint("ftp://example.com/v1"))
+        XCTAssertEqual(
+            OpenAICompatProvider.normalizeEndpoint("https://api.example.com/v1/")?.absoluteString,
+            "https://api.example.com/v1/chat/completions"
+        )
+        let invalidProvider = OpenAICompatProvider(baseURL: "invalid://", model: "gpt-4o", apiKey: "sk-test")
+        XCTAssertFalse(invalidProvider.isAvailable)
+    }
+
+    func testCacheKeyDistinguishesModelAndBaseURL() {
+        let k1 = TranslationCache.makeKey(
+            engine: .openai, profileID: "p1", model: "model-a", baseURL: "https://a.example.com/v1",
+            source: .en, target: .zhHans, style: .general, offlineOnly: false, text: "hello"
+        )
+        let k2 = TranslationCache.makeKey(
+            engine: .openai, profileID: "p1", model: "model-b", baseURL: "https://a.example.com/v1",
+            source: .en, target: .zhHans, style: .general, offlineOnly: false, text: "hello"
+        )
+        let k3 = TranslationCache.makeKey(
+            engine: .openai, profileID: "p1", model: "model-a", baseURL: "https://b.example.com/v1",
+            source: .en, target: .zhHans, style: .general, offlineOnly: false, text: "hello"
+        )
+        XCTAssertNotEqual(k1, k2)
+        XCTAssertNotEqual(k1, k3)
+    }
+
+    func testTranslateWithSpecificEngineDoesNotFallback() async {
+        final class Flag: @unchecked Sendable {
+            var fallbackCalled = false
+        }
+        let flag = Flag()
+        let failingDeepL = MockProvider(name: "DeepL", providerID: "deepl", requiresNetwork: true, isAvailable: true) { _ in
+            throw TranslationError.rateLimited("DeepL")
+        }
+        let backupGoogle = MockProvider(name: "Google", providerID: "google", requiresNetwork: true, isAvailable: true) { _ in
+            flag.fallbackCalled = true
+            return "FALLBACK"
+        }
+        let service = TranslationService(
+            config: .init(primary: .openai, useCache: false),
+            cache: TranslationCache(capacity: 8),
+            breaker: EngineBreaker(cooldown: 60),
+            customProviders: [failingDeepL, backupGoogle]
+        )
+        do {
+            _ = try await service.translateWithSpecificEngine(.deepl, text: "hello", from: .en, to: .zhHans)
+            XCTFail("指定副引擎失败时不应降级")
+        } catch {
+            XCTAssertFalse(flag.fallbackCalled, "指定副引擎对比模式绝不能悄悄降级到其他引擎")
+        }
     }
 
     @MainActor
@@ -194,5 +271,86 @@ final class TranslationAndPersistenceTests: XCTestCase {
             limit: 0
         )
         XCTAssertNil(skipped)
+    }
+
+    func testTranslationServiceTranslateBlocksPreservesOrderAndSkipsBadges() async throws {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var seen: [String] = []
+            func append(_ text: String) {
+                lock.lock()
+                seen.append(text)
+                lock.unlock()
+            }
+        }
+        let recorder = Recorder()
+        let translations: [String: String] = [
+            "No (tell the agent)": "否（告诉代理）",
+            "Skip": "跳过",
+            "Submit": "提交",
+        ]
+        let mock = MockProvider(name: "Mock", providerID: "mock", requiresNetwork: false, isAvailable: true) { text in
+            recorder.append(text)
+            return translations[text] ?? "[\(text)]"
+        }
+
+        let service = TranslationService(
+            config: .init(primary: .auto, useCache: false),
+            cache: TranslationCache(capacity: 8),
+            breaker: EngineBreaker(cooldown: 60),
+            customProviders: [mock]
+        )
+
+        let outcome = try await service.translateBlocks(
+            ["4", "No (tell the agent)", "Skip", "Submit"],
+            from: .en,
+            to: .zhHans
+        )
+        XCTAssertEqual(outcome.blocks, ["4", "否（告诉代理）", "跳过", "提交"])
+        XCTAssertFalse(recorder.seen.contains("4"), "纯数字徽章不应发送给翻译引擎")
+        XCTAssertEqual(recorder.seen, ["No (tell the agent)", "Skip", "Submit"])
+
+        // 纯离线模式应拦截云引擎块级翻译
+        let cloud = MockProvider(name: "Cloud", providerID: "cloud", requiresNetwork: true, isAvailable: true) { text in
+            return "CLOUD:\(text)"
+        }
+        let offlineService = TranslationService(
+            config: .init(primary: .auto, offlineOnly: true, useCache: false),
+            cache: TranslationCache(capacity: 8),
+            breaker: EngineBreaker(cooldown: 60),
+            customProviders: [cloud]
+        )
+        do {
+            _ = try await offlineService.translateBlocks(["Hello", "World"], from: .en, to: .zhHans)
+            XCTFail("纯离线模式应拦截云端块级翻译")
+        } catch let err as TranslationError {
+            if case .offlineModeUnavailable = err {
+                // OK
+            } else {
+                XCTFail("应抛出 offlineModeUnavailable，实际为 \(err)")
+            }
+        }
+
+        // CancellationError 不得降级到下一个引擎
+        let cancelling = MockProvider(name: "P1", providerID: "p1", requiresNetwork: true, isAvailable: true) { _ in
+            throw CancellationError()
+        }
+        let fallbackRecorder = Recorder()
+        let fallback = MockProvider(name: "P2", providerID: "p2", requiresNetwork: true, isAvailable: true) { text in
+            fallbackRecorder.append(text)
+            return text
+        }
+        let cancelService = TranslationService(
+            config: .init(primary: .auto, useCache: false),
+            cache: TranslationCache(capacity: 8),
+            breaker: EngineBreaker(cooldown: 60),
+            customProviders: [cancelling, fallback]
+        )
+        do {
+            _ = try await cancelService.translateBlocks(["One", "Two"], from: .en, to: .zhHans)
+            XCTFail("应抛出 CancellationError")
+        } catch is CancellationError {
+            XCTAssertTrue(fallbackRecorder.seen.isEmpty)
+        }
     }
 }
